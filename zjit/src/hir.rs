@@ -1257,6 +1257,10 @@ pub enum Insn {
         state: InsnId,
         cd: *const rb_call_data,
     },
+    /// Runtime-dispatched direct call to a compiled keyword lambda ISEQ via `ISEQ_BODY(iseq)->jit_entry`.
+    /// `proc` is a non-null `*const rb_proc_t` validated by `rb_zjit_resolve_proc_iseq_dynamic`,
+    /// which proves the receiver is an ordinary, unrefined lambda whose parameters match `args` in caller order.
+    InvokeProcIseqDynamic { proc: InsnId, args: Vec<InsnId>, state: InsnId },
     /// Fast-path `yield`: the enclosing frame's block is a known ISEQ block, so push its frame
     /// inline and jump straight to its JIT entry. `iseq` is the comptime-known block iseq; the
     /// tag + iseq-identity guards live in preceding HIR instructions, and `captured` is the
@@ -1649,6 +1653,11 @@ macro_rules! for_each_operand_impl {
                 $visit_many!(args);
                 $visit_one!(*state);
             }
+            Insn::InvokeProcIseqDynamic { proc, args, state } => {
+                $visit_one!(*proc);
+                $visit_many!(args);
+                $visit_one!(*state);
+            }
             Insn::PushInlineFrame { recv, state, exit_state, block, .. } => {
                 $visit_one!(*recv);
                 if let Some(BlockHandler::BlockArgProc(id)) = &$($mut)? *block {
@@ -2025,7 +2034,7 @@ impl Insn {
             Insn::IncrCounter(_) => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Stats),
             Insn::IncrCounterPtr { .. } => Effect::read_write(abstract_heaps::Empty, abstract_heaps::Stats),
             Insn::CheckInterrupts { .. } => Effect::read_write(abstract_heaps::InterruptFlag, abstract_heaps::Control),
-            Insn::InvokeProc { .. } => effects::Any,
+            Insn::InvokeProcIseqDynamic { .. } | Insn::InvokeProc { .. } => effects::Any,
             Insn::InvokeBlockIseqDirect { .. } => effects::Any,
             Insn::RefineType { .. } => effects::Empty,
             Insn::Entries { .. } => effects::Any,
@@ -2398,6 +2407,11 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
                 if flags & VM_CALL_KW_SPLAT != 0 {
                     write!(f, ", kw_splat")?;
                 }
+                Ok(())
+            }
+            Insn::InvokeProcIseqDynamic { proc, args, .. } => {
+                write!(f, "InvokeProcIseqDynamic {proc}")?;
+                write_separated!(f, ", ", ", ", args);
                 Ok(())
             }
             Insn::InvokeBlockIseqDirect { iseq, captured, args, .. } => {
@@ -3520,6 +3534,53 @@ impl Function {
         (join_block, join_param)
     }
 
+    fn dispatch_invoke_proc_dynamic(
+        &mut self,
+        block: BlockId,
+        insn_idx: u32,
+        cd: *const rb_call_data,
+        recv: InsnId,
+        args: Vec<InsnId>,
+        state: InsnId,
+    ) -> (BlockId, InsnId) {
+        let cd_const = self.push_insn(block, Insn::Const { val: Const::CPtr(cd as *const u8) });
+        let cfunc = if get_option!(stats) {
+            crate::codegen::resolve_proc_iseq_dynamic_stats as *const u8
+        } else {
+            crate::codegen::rb_zjit_resolve_proc_iseq_dynamic as *const u8
+        };
+        let proc = self.push_insn(block, Insn::CCall {
+            cfunc,
+            recv,
+            args: vec![cd_const],
+            name: ID!(resolve_proc_iseq_dynamic),
+            owner: Qnil,
+            return_type: types::CPtr,
+            // Callee compilation and invalidation mutate ISEQ_BODY(iseq)->jit_entry across calls.
+            elidable: false,
+        });
+        let null = self.push_insn(block, Insn::Const { val: Const::CPtr(std::ptr::null()) });
+        let is_null = self.push_insn(block, Insn::IsBitEqual { left: proc, right: null });
+        let direct = self.new_block(insn_idx);
+        let fallback = self.new_block(insn_idx);
+        let join = self.new_block(insn_idx);
+        let result = self.push_insn(join, Insn::Param);
+        self.push_insn(block, Insn::CondBranch {
+            val: is_null,
+            if_true: BranchEdge { target: fallback, args: vec![] },
+            if_false: BranchEdge { target: direct, args: vec![] },
+        });
+        let direct_val = self.push_insn(direct, Insn::InvokeProcIseqDynamic {
+            proc,
+            args: args.clone(),
+            state,
+        });
+        self.push_insn(direct, Insn::Jump(BranchEdge { target: join, args: vec![direct_val] }));
+        let fallback_val = self.push_insn(fallback, Insn::InvokeProc { recv, args, state, cd });
+        self.push_insn(fallback, Insn::Jump(BranchEdge { target: join, args: vec![fallback_val] }));
+        (join, result)
+    }
+
     // Add an instruction to an SSA block
     fn push_insn_id(&mut self, block: BlockId, insn_id: InsnId) -> InsnId {
         self.blocks[block].insns.push(insn_id);
@@ -3960,7 +4021,7 @@ impl Function {
             Insn::InvokeSuperForward { .. } => types::BasicObject,
             Insn::InvokeBlock { .. } => types::BasicObject,
             Insn::InvokeBlockIfunc { .. } => types::BasicObject,
-            Insn::InvokeProc { .. } => types::BasicObject,
+            Insn::InvokeProcIseqDynamic { .. } | Insn::InvokeProc { .. } => types::BasicObject,
             Insn::InvokeBlockIseqDirect { .. } => types::BasicObject,
             Insn::InvokeBuiltin { return_type, .. } => *return_type,
             Insn::Defined { pushval, .. } => Type::from_value(*pushval).union(types::NilClass),
@@ -5064,7 +5125,7 @@ impl Function {
     /// Also try and inline constant caches, specialize object allocations, and more.
     fn type_specialize(&mut self) {
         let send_counters = std::mem::take(&mut self.send_counters);
-        for block in self.reverse_post_order() {
+        for mut block in self.reverse_post_order() {
             let old_insns = std::mem::take(&mut self.blocks[block].insns);
             assert!(self.blocks[block].insns.is_empty());
             for insn_id in old_insns {
@@ -5384,6 +5445,13 @@ impl Function {
                                     self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
                                     if let Some(profiled_type) = profiled_type {
                                         recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
+                                    }
+                                    if flags & VM_CALL_KWARG != 0 && flags & (VM_CALL_KW_SPLAT | VM_CALL_ARGS_BLOCKARG | VM_CALL_FORWARDING) == 0 {
+                                        let idx = self.frame_state(state).insn_idx() as u32;
+                                        let (end, result) = self.dispatch_invoke_proc_dynamic(block, idx, cd, recv, args, state);
+                                        self.make_equal_to(insn_id, result);
+                                        block = end;
+                                        continue;
                                     }
                                     let invoke_proc = self.push_insn(block, Insn::InvokeProc { recv, args, state, cd });
                                     self.make_equal_to(insn_id, invoke_proc);
@@ -8441,6 +8509,13 @@ impl Function {
             | Insn::InvokeProc { recv, ref args, .. }
             | Insn::ArrayInclude { target: recv, elements: ref args, .. } => {
                 self.assert_subtype(insn_id, recv, types::BasicObject)?;
+                for &arg in args {
+                    self.assert_subtype(insn_id, arg, types::BasicObject)?;
+                }
+                Ok(())
+            }
+            Insn::InvokeProcIseqDynamic { proc, ref args, .. } => {
+                self.assert_subtype(insn_id, proc, types::CPtr)?;
                 for &arg in args {
                     self.assert_subtype(insn_id, arg, types::BasicObject)?;
                 }

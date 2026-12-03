@@ -1865,6 +1865,72 @@ fn test_optimized_method_call_proc_call_kwarg() {
 }
 
 #[test]
+fn test_proc_iseq_dynamic_megamorphic() {
+    set_call_threshold(4);
+    crate::options::set_num_profiles(2);
+    eval("
+        def invoke(p, x) = p.call(x, a: 2, b: 3)
+        PROCS = (0...10).map do |i|
+            # Distinct lambda ISEQs (> DISTRIBUTION_SIZE = 8) with extra locals.
+            eval(\"->(x, a: 0, b: 0) { tmp = x + a; [#{i}, tmp + b] }\")
+        end
+        MANY_LOCALS = ->(x, a: 0, b: 0) { l1 = 1; l2 = 2; l3 = 3; l4 = 4; l5 = 5; l6 = 6; l7 = 7; l8 = 8; l9 = 9; x + a + b + l1 + l2 + l3 + l4 + l5 + l6 + l7 + l8 + l9 }
+        6.times do
+            PROCS.each_with_index { |p, i| invoke(p, i) }
+            invoke(MANY_LOCALS, 10)
+        end
+    ");
+    assert_snapshot!(assert_compiles("PROCS.each_with_index.map { |p, i| invoke(p, i) }"), @"[[0, 5], [1, 6], [2, 7], [3, 8], [4, 9], [5, 10], [6, 11], [7, 12], [8, 13], [9, 14]]");
+    assert_snapshot!(assert_compiles("invoke(MANY_LOCALS, 10)"), @"60");
+    assert_snapshot!(assert_compiles_allowing_exits("GC.start; invoke(PROCS[9], 20)"), @"[9, 25]");
+}
+
+#[test]
+fn test_proc_iseq_dynamic_callee_invalidation() {
+    set_call_threshold(4);
+    crate::options::set_num_profiles(2);
+    eval("
+        class Box
+          def bonus = 10
+        end
+        BOX = Box.new
+        def invoke(p) = p.call(a: 1, b: 2)
+        L1 = ->(a:, b:) { a + b + BOX.bonus }
+        L2 = ->(a:, b:) { a * b + BOX.bonus }
+        6.times { invoke(L1); invoke(L2) }
+    ");
+    assert_snapshot!(assert_compiles("[invoke(L1), invoke(L2)]"), @"[13, 12]");
+
+    // Redefining Box#bonus invalidates L1 and L2; dynamic dispatch must fall back until they recompile.
+    eval("class Box; def bonus = 100; end");
+    assert_snapshot!(assert_compiles_allowing_exits("[invoke(L1), invoke(L2)]"), @"[103, 102]");
+    eval("6.times { invoke(L1); invoke(L2) }");
+    assert_snapshot!(assert_compiles("[invoke(L1), invoke(L2)]"), @"[103, 102]");
+}
+
+#[test]
+fn test_proc_iseq_dynamic_fallbacks_and_exits() {
+    set_call_threshold(4);
+    crate::options::set_num_profiles(2);
+    eval("
+        def invoke(p, x) = p.call(x, a: 1, b: 2)
+        def target_method(x, a:, b:) = [x, a, b]
+        L_FAST = ->(x, a:, b:) { x + a + b }
+        L_EXIT = ->(x, a:, b:) { x == :exit ? x.to_s : (x + a + b) }
+        L_RET = ->(x, a:, b:) { return x + a if x > 0; x + b }
+        L_BRK = ->(x, a:, b:) { break x + b if x > 0; x + a }
+        L_PERM = ->(x, b:, a:) { [x, b, a] }
+        NON_LAMBDA = proc { |x, a:, b:| [x, a, b] }
+        FROM_METHOD = method(:target_method).to_proc
+        BAD_KW = ->(x, a:, c:) { [x, a, c] }
+        6.times { invoke(L_FAST, 10); invoke(L_EXIT, 20); invoke(L_RET, 10); invoke(L_BRK, 10) }
+    ");
+    assert_snapshot!(assert_compiles("[invoke(L_FAST, 10), invoke(L_PERM, 1), invoke(NON_LAMBDA, 2), invoke(FROM_METHOD, 3)]"), @"[13, [1, 2, 1], [2, 1, 2], [3, 1, 2]]");
+    assert_snapshot!(assert_compiles_allowing_exits("[invoke(L_EXIT, :exit), invoke(L_RET, 10), invoke(L_RET, -1), invoke(L_BRK, 10)]"), @r#"["exit", 11, 1, 12]"#);
+    assert_snapshot!(assert_compiles_allowing_exits("begin; invoke(BAD_KW, 1); rescue ArgumentError => e; e.class; end"), @"ArgumentError");
+}
+
+#[test]
 fn test_optimized_method_call_proc_call_kwarg_to_hash() {
     set_call_threshold(2);
     assert_snapshot!(assert_compiles("
